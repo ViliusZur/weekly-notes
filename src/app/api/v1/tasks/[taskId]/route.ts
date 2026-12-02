@@ -6,15 +6,17 @@ import { isoDate, skippedReason, taskTitle } from "@/server/validation";
 
 type Context = RouteContext<"/api/v1/tasks/[taskId]">;
 
+const placement = z.object({ list: z.enum(["weekly", "day"]), before: z.uuid().nullable() });
+
 const patchSchema = z.object({
   title: taskTitle.optional(),
   assignedDate: isoDate.nullable().optional(),
   status: z.enum(TASK_STATUSES).optional(),
   skippedReason: skippedReason.nullable().optional(),
-  /** Where the task lands in one of its lists, e.g. after dragging it. */
-  place: z
-    .object({ list: z.enum(["weekly", "day"]), before: z.uuid().nullable() })
-    .optional(),
+  /** Move the task to another ISO week (its day, if any, must be in that week). */
+  week: z.object({ isoYear: z.int(), isoWeek: z.int() }).optional(),
+  /** Where the task lands in its lists, e.g. after dragging it: one spot, or one per list. */
+  place: z.union([placement, z.array(placement).max(2)]).optional(),
 });
 
 async function taskIdFrom(context: Context) {

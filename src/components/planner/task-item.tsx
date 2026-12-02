@@ -1,7 +1,18 @@
 "use client";
 
 import { useDraggable, useDroppable } from "@dnd-kit/core";
-import { GripVertical, MoreHorizontal, Pencil, PhoneCall, RotateCcw, SkipForward, Trash2 } from "lucide-react";
+import {
+  CalendarArrowDown,
+  CalendarArrowUp,
+  ChevronDown,
+  GripVertical,
+  MoreHorizontal,
+  Pencil,
+  PhoneCall,
+  RotateCcw,
+  SkipForward,
+  Trash2,
+} from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -24,7 +35,16 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import type { TaskDto } from "@/lib/api-types";
 import { cn } from "@/lib/utils";
-import { dayOfMonth, formatWeekday, formatWeekdayLong } from "@/lib/weeks";
+import {
+  dayOfMonth,
+  formatMonthDay,
+  formatWeekday,
+  formatWeekdayLong,
+  formatWeekRange,
+  shiftWeek,
+  weekDates,
+  weekKeyOfDate,
+} from "@/lib/weeks";
 import { justDragged, type DragData, type ListId, type RowData } from "./task-dnd";
 import type { WeekActions } from "./use-week";
 
@@ -49,6 +69,9 @@ export function TaskItem({
 }) {
   const [editing, setEditing] = useState(false);
   const [skipOpen, setSkipOpen] = useState(false);
+  // Which other week the menu is showing days for, to move the task there.
+  const [moveShift, setMoveShift] = useState<1 | -1 | null>(null);
+  const moveTarget = moveShift && shiftWeek(weekKeyOfDate(dates[0]), moveShift);
   const pending = task.id.startsWith("temp-");
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, isDragging } = useDraggable({
     id: `${list}:${task.id}`,
@@ -171,7 +194,7 @@ export function TaskItem({
         )}
       </div>
       {/* Non-modal so the skip dialog can take focus when opened from a menu item. */}
-      <DropdownMenu modal={false}>
+      <DropdownMenu modal={false} onOpenChange={(open) => !open && setMoveShift(null)}>
         <DropdownMenuTrigger asChild>
           <Button
             variant="ghost"
@@ -185,41 +208,36 @@ export function TaskItem({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-64">
           <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Plan for</DropdownMenuLabel>
-          <div className="grid grid-cols-4 gap-1 pb-1">
-            {dates.map((date) => {
-              const current = task.assignedDate === date;
-              return (
-                <DropdownMenuItem
-                  key={date}
-                  aria-label={`${formatWeekdayLong(date)}${date === today ? ", today" : ""}`}
-                  aria-current={current ? "true" : undefined}
-                  onSelect={() => planFor(date)}
-                  className={cn(
-                    "flex-col items-center justify-center gap-0 px-0 py-1.5 sm:py-1",
-                    current && "bg-primary text-primary-foreground focus:bg-primary/90 focus:text-primary-foreground",
-                  )}
-                >
-                  <span className={cn("text-[11px] opacity-70", date === today && !current && "font-semibold text-primary opacity-100")}>
-                    {formatWeekday(date)}
-                  </span>
-                  <span className="text-base leading-tight font-semibold tabular-nums">{dayOfMonth(date)}</span>
-                </DropdownMenuItem>
-              );
-            })}
-            <DropdownMenuItem
-              aria-label="No specific day"
-              aria-current={task.assignedDate === null ? "true" : undefined}
-              onSelect={() => planFor(null)}
-              className={cn(
-                "flex-col items-center justify-center gap-0 px-0 py-1.5 text-center sm:py-1",
-                task.assignedDate === null &&
-                  "bg-primary text-primary-foreground focus:bg-primary/90 focus:text-primary-foreground",
-              )}
-            >
-              <span className="text-[11px] opacity-70">Any</span>
-              <span className="text-sm leading-tight font-semibold">day</span>
-            </DropdownMenuItem>
-          </div>
+          <DayGrid dates={dates} today={today} selected={task.assignedDate} onPick={planFor} />
+          <DropdownMenuSeparator />
+          {([1, -1] as const).map((shift) => {
+            const Icon = moveShift === shift ? ChevronDown : shift === 1 ? CalendarArrowDown : CalendarArrowUp;
+            return (
+              <DropdownMenuItem
+                key={shift}
+                aria-expanded={moveShift === shift}
+                // Keeps the menu open and shows the other week's days below.
+                onSelect={(event) => {
+                  event.preventDefault();
+                  setMoveShift(moveShift === shift ? null : shift);
+                }}
+              >
+                <Icon aria-hidden /> {shift === 1 ? "Move to next week" : "Move to previous week"}
+              </DropdownMenuItem>
+            );
+          })}
+          {moveShift && (
+            <>
+              <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">
+                Move to {formatWeekRange(moveTarget!)}
+              </DropdownMenuLabel>
+              <DayGrid
+                dates={weekDates(moveTarget!)}
+                today={today}
+                onPick={(date) => actions.moveToWeek(task, moveTarget!, date)}
+              />
+            </>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => setEditing(true)}>
             <Pencil aria-hidden /> Rename
@@ -246,6 +264,51 @@ export function TaskItem({
         onSkip={(reason) => actions.updateTask(task.id, { status: "skipped", skippedReason: reason || null })}
       />
     </li>
+  );
+}
+
+/** A week's days and "Any day" as a grid of menu items; `selected` is highlighted (null: Any day). */
+function DayGrid({
+  dates,
+  today,
+  selected,
+  onPick,
+}: {
+  dates: string[];
+  today: string;
+  selected?: string | null;
+  onPick: (date: string | null) => void;
+}) {
+  const active = "bg-primary text-primary-foreground focus:bg-primary/90 focus:text-primary-foreground";
+  return (
+    <div className="grid grid-cols-4 gap-1 pb-1">
+      {dates.map((date) => {
+        const current = selected === date;
+        return (
+          <DropdownMenuItem
+            key={date}
+            aria-label={`${formatWeekdayLong(date)} ${formatMonthDay(date)}${date === today ? ", today" : ""}`}
+            aria-current={current ? "true" : undefined}
+            onSelect={() => onPick(date)}
+            className={cn("flex-col items-center justify-center gap-0 px-0 py-1.5 sm:py-1", current && active)}
+          >
+            <span className={cn("text-[11px] opacity-70", date === today && !current && "font-semibold text-primary opacity-100")}>
+              {formatWeekday(date)}
+            </span>
+            <span className="text-base leading-tight font-semibold tabular-nums">{dayOfMonth(date)}</span>
+          </DropdownMenuItem>
+        );
+      })}
+      <DropdownMenuItem
+        aria-label="No specific day"
+        aria-current={selected === null ? "true" : undefined}
+        onSelect={() => onPick(null)}
+        className={cn("flex-col items-center justify-center gap-0 px-0 py-1.5 text-center sm:py-1", selected === null && active)}
+      >
+        <span className="text-[11px] opacity-70">Any</span>
+        <span className="text-sm leading-tight font-semibold">day</span>
+      </DropdownMenuItem>
+    </div>
   );
 }
 

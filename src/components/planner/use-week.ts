@@ -1,12 +1,22 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { api, ApiError, errorMessage } from "@/lib/api-client";
 import type { TaskDto, WeekDto, WeekNotesDto } from "@/lib/api-types";
 import { decodeTask, decodeWeek, encodeTaskContent } from "@/lib/content-codec";
-import { moveTask, nextPositions, PlacementError, type Placement, type TaskMove } from "@/lib/task-order";
-import type { WeekKey } from "@/lib/weeks";
+import {
+  dayList,
+  inWeeklyList,
+  moveTask,
+  nextPositions,
+  PlacementError,
+  weeklyList,
+  type Placement,
+  type TaskMove,
+} from "@/lib/task-order";
+import { formatMonthDay, formatWeekday, weekPath, weeksBetween, type WeekKey } from "@/lib/weeks";
 import { useCodec } from "@/components/encryption/encryption-gate";
 
 export function weekQueryKey({ isoYear, isoWeek }: WeekKey) {
@@ -44,6 +54,33 @@ function arrange(tasks: TaskDto[], taskId: string, move: TaskMove) {
   }
 }
 
+/** The week's tasks once `task` arrives: at the bottom of its lists, then at each spot in `places`. */
+function arrive(tasks: TaskDto[], task: TaskDto, assignedDate: string | null, places: Placement[]) {
+  const others = tasks.filter((t) => t.id !== task.id);
+  let result = [...others, { ...task, assignedDate, ...nextPositions(others) }];
+  for (const place of places) result = arrange(result, task.id, { place });
+  return result;
+}
+
+/** Spots that put `task` back where it is now in each of its lists. */
+function spotsOf(tasks: TaskDto[], task: TaskDto): Placement[] {
+  const after = (list: TaskDto[]) => list[list.findIndex((t) => t.id === task.id) + 1]?.id ?? null;
+  const places: Placement[] = [];
+  if (inWeeklyList(task)) places.push({ list: "weekly", before: after(weeklyList(tasks)) });
+  if (task.assignedDate) places.push({ list: "day", before: after(dayList(tasks, task.assignedDate)) });
+  return places;
+}
+
+type Relocation = {
+  task: TaskDto;
+  from: WeekKey;
+  to: WeekKey;
+  assignedDate: string | null;
+  places: Placement[];
+  /** Where the task sat in `from`, to offer an Undo that puts it back; none for the undo itself. */
+  back?: Placement[];
+};
+
 /**
  * Every write to a week runs in one mutation scope, so writes reach the server in order
  * and each one reads the latest version (for `If-Match`) from the cache when it runs.
@@ -52,6 +89,7 @@ function arrange(tasks: TaskDto[], taskId: string, move: TaskMove) {
 export function useWeekActions(key: WeekKey) {
   const queryClient = useQueryClient();
   const codec = useCodec();
+  const router = useRouter();
   const queryKey = weekQueryKey(key);
   const scope = { id: `week-${key.isoYear}-${key.isoWeek}` };
 
@@ -189,6 +227,66 @@ export function useWeekActions(key: WeekKey) {
     },
   });
 
+  // Moving a task to another week takes it out of one week's cache and into the other's.
+  const relocate = useMutation({
+    scope,
+    mutationFn: async ({ task, from, to, assignedDate, places }: Relocation) => {
+      const version = queryClient.getQueryData<WeekDto>(weekQueryKey(from))?.tasks.find((t) => t.id === task.id)?.version;
+      const body = { week: to, assignedDate, ...(places.length > 0 && { place: places }) };
+      return decodeTask(
+        codec,
+        await api<TaskDto>(`/api/v1/tasks/${task.id}`, { method: "PATCH", body, version: version ?? task.version }),
+      );
+    },
+    onMutate: async ({ task, from, to, assignedDate, places }) => {
+      await Promise.all([
+        queryClient.cancelQueries({ queryKey: weekQueryKey(from) }),
+        queryClient.cancelQueries({ queryKey: weekQueryKey(to) }),
+      ]);
+      queryClient.setQueryData<WeekDto>(weekQueryKey(from), (week) =>
+        week ? { ...week, tasks: week.tasks.filter((t) => t.id !== task.id) } : week,
+      );
+      queryClient.setQueryData<WeekDto>(weekQueryKey(to), (week) =>
+        week ? { ...week, tasks: arrive(week.tasks, task, assignedDate, places) } : week,
+      );
+    },
+    onSuccess: (moved, { task, from, to, assignedDate, back }) => {
+      queryClient.setQueryData<WeekDto>(weekQueryKey(to), (week) =>
+        week ? { ...week, tasks: week.tasks.map((t) => (t.id === moved.id ? moved : t)) } : week,
+      );
+      if (!back) return;
+      const shift = weeksBetween(from, to);
+      const where = shift === 1 ? "next week" : shift === -1 ? "last week" : "another week";
+      const day = assignedDate ? ` (${formatWeekday(assignedDate)} ${formatMonthDay(assignedDate)})` : "";
+      toast.success(`Moved to ${where}${day}`, {
+        duration: 8000,
+        action: {
+          label: "Undo",
+          onClick: () =>
+            relocate.mutate({ task: moved, from: to, to: from, assignedDate: task.assignedDate, places: back }),
+        },
+        cancel: { label: "Open week", onClick: () => router.push(weekPath(to)) },
+      });
+    },
+    onError: (error, { from, to }) => {
+      void queryClient.invalidateQueries({ queryKey: weekQueryKey(from) });
+      void queryClient.invalidateQueries({ queryKey: weekQueryKey(to) });
+      if (error instanceof ApiError && error.isConflict) {
+        toast.info("This changed somewhere else, so we refreshed it.");
+      } else {
+        toast.error(errorMessage(error));
+      }
+    },
+    // Other tasks in the target week may have been renumbered, and the week may be new.
+    onSettled: (_moved, _error, { to }) => queryClient.invalidateQueries({ queryKey: weekQueryKey(to) }),
+  });
+
+  /** Moves a task to another week, on `assignedDate` (a day of that week) or none, with an Undo. */
+  function moveToWeek(task: TaskDto, to: WeekKey, assignedDate: string | null) {
+    const back = spotsOf(current()?.tasks ?? [], task);
+    relocate.mutate({ task, from: key, to, assignedDate, places: [], back });
+  }
+
   const undoCallImport = useMutation({
     mutationFn: (callId: string) => api(`/api/v1/calls/${callId}/plan-import`, { method: "DELETE" }),
     onSuccess: () => {
@@ -204,6 +302,7 @@ export function useWeekActions(key: WeekKey) {
       createTask.mutate({ input, tempId: `temp-${crypto.randomUUID()}` }),
     updateTask: (taskId: string, patch: TaskPatch) => updateTask.mutate({ taskId, patch }),
     deleteTask: (taskId: string) => deleteTask.mutate(taskId),
+    moveToWeek,
     setDirection: (value: string) => setDirection.mutateAsync(value),
     setNotes: (notes: string) => setNotes.mutateAsync(notes),
     undoCallImport: (callId: string) => undoCallImport.mutate(callId),

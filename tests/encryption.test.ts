@@ -141,6 +141,19 @@ describe("encrypted notebook", () => {
     expect(row.proofHash).not.toBe(vault.proof);
   });
 
+  it("moves a task to another week without touching its encrypted title", async () => {
+    const { owner, taskId } = await seededUser();
+    const { vault } = await encrypt(owner.id);
+    const next = { isoYear: week.isoYear, isoWeek: week.isoWeek + 1 };
+    const [sealed] = (await getWeek(owner.id, week, vault.proof)).tasks;
+
+    await expect(updateTask(owner.id, taskId, { week: next }, undefined)).rejects.toMatchObject({ status: 423 });
+    const moved = await updateTask(owner.id, taskId, { week: next }, undefined, vault.proof);
+    expect(moved.title).toBe(sealed.title);
+    const opened = await decodeWeek(vaultCodec(vault.key), await getWeek(owner.id, next, vault.proof));
+    expect(opened.tasks).toMatchObject([{ title: "Write investor update", status: "skipped" }]);
+  });
+
   it("refuses to read or change content while locked", async () => {
     const { owner, taskId } = await seededUser();
     const { vault } = await encrypt(owner.id);
