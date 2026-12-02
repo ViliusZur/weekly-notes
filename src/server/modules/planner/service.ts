@@ -4,9 +4,17 @@ import type { Task } from "@/server/db/schema";
 import { HttpError, notFound, VersionConflict } from "@/server/http";
 import { contentValue } from "@/server/modules/encryption/content";
 import { withContentAccess } from "@/server/modules/encryption/service";
-import type { TaskDto, TaskKind, TaskStatus, WeekDto, WeekNotesDto, WeekSummaryDto } from "@/lib/api-types";
+import type {
+  CloseWeekResult,
+  TaskDto,
+  TaskKind,
+  TaskStatus,
+  WeekDto,
+  WeekNotesDto,
+  WeekSummaryDto,
+} from "@/lib/api-types";
 import { moveTask, nextPositions, PlacementError, type Placement, type TaskMove } from "@/lib/task-order";
-import { compareWeeks, isValidWeekKey, weekDates, weekStartDate, type WeekKey } from "@/lib/weeks";
+import { compareWeeks, isValidWeekKey, shiftWeek, weekDates, weekStartDate, type WeekKey } from "@/lib/weeks";
 import * as repo from "./repository";
 
 /*
@@ -41,6 +49,11 @@ async function readWeek(ex: Executor, userId: string, key: WeekKey): Promise<Wee
   const [taskRows, processedCalls] = week
     ? await Promise.all([repo.listTasks(ex, week.id), repo.listProcessedCallsForWeek(ex, userId, key)])
     : [[], []];
+  const carriedOverTaskIds = await repo.listCarriedOverSourceIds(
+    ex,
+    userId,
+    taskRows.map((task) => task.id),
+  );
 
   return {
     isoYear: key.isoYear,
@@ -52,6 +65,7 @@ async function readWeek(ex: Executor, userId: string, key: WeekKey): Promise<Wee
     notes: week?.notes ?? "",
     notesVersion: week?.notesVersion ?? 0,
     tasks: taskRows.map(toTaskDto),
+    carriedOverTaskIds,
     callImports: processedCalls
       .filter((call) => call.importResult && !call.importResult.undoneAt)
       .map((call) => ({
@@ -239,6 +253,64 @@ export async function deleteTask(userId: string, taskId: string, proof?: Proof) 
     const found = await repo.findOwnedTask(tx, userId, taskId);
     if (!found) throw notFound("Task");
     await repo.deleteTask(tx, taskId);
+  });
+}
+
+/**
+ * Closes a week: copies the chosen tasks (open or skipped ones) to the bottom of next week's
+ * to-do list, without a day, each linked to its original, and marks open originals skipped with
+ * `skippedReason`. Choosing none is fine. Nothing gets locked; the week stays editable.
+ *
+ * A task that was already carried over (by an earlier close or a planning call) is never copied
+ * again. Titles are copied as stored, so encrypted ones stay encrypted.
+ */
+export async function closeWeek(
+  userId: string,
+  key: WeekKey,
+  input: { taskIds: string[]; skippedReason: string },
+  proof?: Proof,
+): Promise<CloseWeekResult> {
+  assertWeekKey(key);
+  const next = shiftWeek(key, 1);
+  return withContentAccess(userId, proof, async (tx, mode) => {
+    const result: CloseWeekResult = { nextWeek: next, carried: [], skipped: [] };
+    const reason = contentValue(mode, "task.skippedReason", input.skippedReason) || null;
+    const chosen = new Set(input.taskIds);
+    if (chosen.size === 0) return result;
+
+    const week = await repo.findWeek(tx, userId, key);
+    const rows = week ? await repo.listTasks(tx, week.id) : [];
+    const tasks = rows.filter((task) => chosen.has(task.id));
+    if (tasks.length !== chosen.size) throw new HttpError(422, "Only tasks of this week can be carried over");
+    if (tasks.some((task) => task.status === "done")) throw new HttpError(422, "Done tasks can't be carried over");
+
+    const targetWeek = await repo.ensureWeek(tx, userId, next);
+    await repo.lockWeekOrder(tx, targetWeek.id);
+    const already = new Set(await repo.listCarriedOverSourceIds(tx, userId, [...chosen]));
+    let { position, dayPosition } = await repo.nextTaskPositions(tx, targetWeek.id);
+
+    for (const task of tasks) {
+      if (already.has(task.id)) continue;
+      const copy = await repo.insertTask(tx, {
+        weekId: targetWeek.id,
+        title: task.title,
+        kind: "weekly",
+        assignedDate: null,
+        carriedOverFromTaskId: task.id,
+        position: position++,
+        dayPosition: dayPosition++,
+      });
+      result.carried.push(toTaskDto(copy));
+      if (task.status === "open") {
+        const updated = await repo.updateTask(tx, task.id, task.version, {
+          status: "skipped",
+          skippedReason: reason,
+          completedAt: null,
+        });
+        if (updated) result.skipped.push(toTaskDto(updated));
+      }
+    }
+    return result;
   });
 }
 
