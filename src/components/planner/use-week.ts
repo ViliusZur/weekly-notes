@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { api, ApiError, errorMessage } from "@/lib/api-client";
-import type { TaskDto, WeekDto, WeekNotesDto } from "@/lib/api-types";
+import type { CloseWeekResult, TaskDto, WeekDto, WeekNotesDto } from "@/lib/api-types";
 import { decodeTask, decodeWeek, encodeTaskContent } from "@/lib/content-codec";
 import {
   dayList,
@@ -16,8 +16,11 @@ import {
   type Placement,
   type TaskMove,
 } from "@/lib/task-order";
-import { formatMonthDay, formatWeekday, weekPath, weeksBetween, type WeekKey } from "@/lib/weeks";
+import { formatMonthDay, formatWeekday, shiftWeek, weekPath, weeksBetween, type WeekKey } from "@/lib/weeks";
 import { useCodec } from "@/components/encryption/encryption-gate";
+
+/** Skipped reason given to tasks carried over when their week is closed. */
+export const CARRIED_OVER_REASON = "Moved to next week";
 
 export function weekQueryKey({ isoYear, isoWeek }: WeekKey) {
   return ["week", isoYear, isoWeek] as const;
@@ -287,6 +290,36 @@ export function useWeekActions(key: WeekKey) {
     relocate.mutate({ task, from: key, to, assignedDate, places: [], back });
   }
 
+  // Closing carries the chosen tasks to next week and marks the open ones here skipped.
+  const closeWeek = useMutation({
+    scope,
+    mutationFn: async (taskIds: string[]) => {
+      const skippedReason = await codec.encode("task.skippedReason", CARRIED_OVER_REASON);
+      const result = await api<CloseWeekResult>(`${weekUrl(key)}/close`, {
+        method: "POST",
+        body: { taskIds, skippedReason },
+      });
+      return { ...result, skipped: await Promise.all(result.skipped.map((task) => decodeTask(codec, task))) };
+    },
+    onSuccess: ({ nextWeek, carried, skipped }) => {
+      const byId = new Map(skipped.map((task) => [task.id, task]));
+      setWeek((week) => ({
+        ...week,
+        tasks: week.tasks.map((t) => byId.get(t.id) ?? t),
+        carriedOverTaskIds: [...week.carriedOverTaskIds, ...carried.flatMap((t) => t.carriedOverFromTaskId ?? [])],
+      }));
+      void queryClient.invalidateQueries({ queryKey: weekQueryKey(nextWeek) });
+      const count = carried.length;
+      const message =
+        count === 0 ? "Week closed" : `Carried ${count} task${count === 1 ? "" : "s"} over to week ${nextWeek.isoWeek}`;
+      toast.success(message, {
+        duration: 8000,
+        action: { label: `Open week ${nextWeek.isoWeek}`, onClick: () => router.push(weekPath(nextWeek)) },
+      });
+    },
+    onError: handleError,
+  });
+
   const undoCallImport = useMutation({
     mutationFn: (callId: string) => api(`/api/v1/calls/${callId}/plan-import`, { method: "DELETE" }),
     onSuccess: () => {
@@ -303,6 +336,10 @@ export function useWeekActions(key: WeekKey) {
     updateTask: (taskId: string, patch: TaskPatch) => updateTask.mutate({ taskId, patch }),
     deleteTask: (taskId: string) => deleteTask.mutate(taskId),
     moveToWeek,
+    /** Carries the chosen tasks over to next week; resolves once it is done. */
+    closeWeek: (taskIds: string[]) => closeWeek.mutateAsync(taskIds),
+    closePending: closeWeek.isPending,
+    nextWeek: shiftWeek(key, 1),
     setDirection: (value: string) => setDirection.mutateAsync(value),
     setNotes: (notes: string) => setNotes.mutateAsync(notes),
     undoCallImport: (callId: string) => undoCallImport.mutate(callId),

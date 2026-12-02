@@ -80,6 +80,17 @@ export async function insertTask(ex: Executor, values: typeof tasks.$inferInsert
   return task;
 }
 
+/** Ids of `taskIds` that some task of the owner was carried over from, in any week. */
+export async function listCarriedOverSourceIds(ex: Executor, userId: string, taskIds: string[]) {
+  if (taskIds.length === 0) return [];
+  const rows = await ex
+    .selectDistinct({ id: tasks.carriedOverFromTaskId })
+    .from(tasks)
+    .innerJoin(weeks, eq(tasks.weekId, weeks.id))
+    .where(and(eq(weeks.userId, userId), inArray(tasks.carriedOverFromTaskId, taskIds)));
+  return rows.map((row) => row.id!);
+}
+
 /** Loads a task together with its week, scoped to the owner. */
 export async function findOwnedTask(ex: Executor, userId: string, taskId: string) {
   const [row] = await ex

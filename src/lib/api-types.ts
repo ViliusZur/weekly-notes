@@ -37,7 +37,16 @@ export type WeekDto = {
   /** Version of the notes; 0 when they have never been written. */
   notesVersion: number;
   tasks: TaskDto[];
+  /** Tasks of this week that already have a carried-over copy (in any week), so closing never copies them twice. */
+  carriedOverTaskIds: string[];
   callImports: CallImportBanner[];
+};
+
+/** What closing a week did: the copies made in the next week and the originals marked skipped. */
+export type CloseWeekResult = {
+  nextWeek: { isoYear: number; isoWeek: number };
+  carried: TaskDto[];
+  skipped: TaskDto[];
 };
 
 export type WeekNotesDto = { notes: string; notesVersion: number };

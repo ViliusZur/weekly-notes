@@ -52,6 +52,7 @@ import {
 } from "./task-dnd";
 import { TaskItem } from "./task-item";
 import { useAutosave } from "./use-autosave";
+import { CloseWeekButton } from "./close-week-dialog";
 import { useWeek, useWeekActions, type WeekActions } from "./use-week";
 
 /** Below the sticky header and, on phones, the sticky view switcher. */
@@ -217,7 +218,9 @@ function WeekView({ week, today }: { week: WeekDto; today: string }) {
       onDragCancel={stopDragging}
     >
       <div className="flex flex-col gap-4 lg:gap-6">
-        <WeekHeader week={key} currentWeek={currentWeek} />
+        <WeekHeader week={key} currentWeek={currentWeek}>
+          <CloseWeekButton week={week} actions={actions} />
+        </WeekHeader>
 
         {week.callImports.map((callImport) => (
           <div
@@ -313,7 +316,15 @@ function relativeWeekLabel(offset: number) {
 }
 
 /** "Week 46", how far it is from today, and arrows to step between weeks. */
-function WeekHeader({ week, currentWeek }: { week: WeekKey; currentWeek: WeekKey }) {
+function WeekHeader({
+  week,
+  currentWeek,
+  children,
+}: {
+  week: WeekKey;
+  currentWeek: WeekKey;
+  children?: ReactNode;
+}) {
   const offset = weeksBetween(currentWeek, week);
   return (
     <header className="flex items-end justify-between gap-3">
@@ -327,6 +338,7 @@ function WeekHeader({ week, currentWeek }: { week: WeekKey; currentWeek: WeekKey
         <p className="text-sm text-muted-foreground">{formatWeekRange(week)}</p>
       </div>
       <nav aria-label="Weeks" className="flex shrink-0 items-center gap-2">
+        {children}
         {offset !== 0 && (
           <Button asChild variant="outline" size="sm" className="rounded-full">
             <Link href={weekPath(currentWeek)}>Today</Link>

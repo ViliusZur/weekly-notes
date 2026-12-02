@@ -13,6 +13,7 @@ import {
   updateEncryptionSettings,
 } from "@/server/modules/encryption/service";
 import {
+  closeWeek,
   createTask,
   deleteTask,
   getWeek,
@@ -152,6 +153,31 @@ describe("encrypted notebook", () => {
     expect(moved.title).toBe(sealed.title);
     const opened = await decodeWeek(vaultCodec(vault.key), await getWeek(owner.id, next, vault.proof));
     expect(opened.tasks).toMatchObject([{ title: "Write investor update", status: "skipped" }]);
+  });
+
+  it("closes a week by copying encrypted titles as stored, with an encrypted skip reason", async () => {
+    const owner = await createUser();
+    await createTask(owner.id, week, { title: "Renew passport" });
+    const { vault } = await encrypt(owner.id);
+    const codec = vaultCodec(vault.key);
+    const [sealed] = (await getWeek(owner.id, week, vault.proof)).tasks;
+
+    await expect(
+      closeWeek(owner.id, week, { taskIds: [sealed.id], skippedReason: "Moved to next week" }, vault.proof),
+    ).rejects.toMatchObject({ status: 422, body: { code: "encryption_required" } });
+
+    const skippedReason = await codec.encode("task.skippedReason", "Moved to next week");
+    const result = await closeWeek(owner.id, week, { taskIds: [sealed.id], skippedReason }, vault.proof);
+    expect(result.carried[0].title).toBe(sealed.title);
+    expect(await storedText(owner.id)).not.toContain("Moved to next week");
+
+    const next = { isoYear: week.isoYear, isoWeek: week.isoWeek + 1 };
+    expect((await decodeWeek(codec, await getWeek(owner.id, next, vault.proof))).tasks).toMatchObject([
+      { title: "Renew passport", status: "open", carriedOverFromTaskId: sealed.id },
+    ]);
+    expect((await decodeWeek(codec, await getWeek(owner.id, week, vault.proof))).tasks).toMatchObject([
+      { title: "Renew passport", status: "skipped", skippedReason: "Moved to next week" },
+    ]);
   });
 
   it("refuses to read or change content while locked", async () => {
