@@ -119,6 +119,91 @@ describe("moving tasks", () => {
   });
 });
 
+describe("moving tasks to another week", () => {
+  const next = { isoYear: 2026, isoWeek: 43 };
+  const NEXT_MON = "2026-10-19";
+
+  it("takes the task out of this week and puts it at the bottom of the chosen day there", async () => {
+    const owner = await createUser();
+    const a = await createTask(owner.id, week, { title: "A" });
+    const there = await createTask(owner.id, next, { title: "There", assignedDate: NEXT_MON });
+    const thereToo = await createTask(owner.id, next, { title: "There too" });
+    await updateTask(owner.id, a.id, { status: "done" }, undefined);
+
+    const moved = await updateTask(owner.id, a.id, { week: next, assignedDate: NEXT_MON }, undefined);
+    expect(moved).toMatchObject({ assignedDate: NEXT_MON, status: "done", kind: "weekly", title: "A" });
+
+    expect((await getWeek(owner.id, week)).tasks).toEqual([]);
+    const { tasks } = await getWeek(owner.id, next);
+    expect(ids(weeklyList(tasks))).toEqual([thereToo.id, a.id]);
+    expect(ids(dayList(tasks, NEXT_MON))).toEqual([there.id, a.id]);
+  });
+
+  it("leaves the task without a day unless one is picked", async () => {
+    const owner = await createUser();
+    const c = await createTask(owner.id, week, { title: "C", assignedDate: TUE });
+    const moved = await updateTask(owner.id, c.id, { week: next }, undefined);
+    expect(moved.assignedDate).toBeNull();
+  });
+
+  it("creates the target week across a year boundary", async () => {
+    const owner = await createUser();
+    const lastWeek = { isoYear: 2026, isoWeek: 53 };
+    const firstWeek = { isoYear: 2027, isoWeek: 1 };
+    const task = await createTask(owner.id, lastWeek, { title: "New year" });
+    await updateTask(owner.id, task.id, { week: firstWeek, assignedDate: "2027-01-05" }, undefined);
+    const target = await getWeek(owner.id, firstWeek);
+    expect(target.version).toBe(1);
+    expect(target.tasks.map((t) => t.title)).toEqual(["New year"]);
+  });
+
+  it("refuses a day outside the target week and a week that doesn't exist", async () => {
+    const owner = await createUser();
+    const task = await createTask(owner.id, week, { title: "A" });
+    await expect(updateTask(owner.id, task.id, { week: next, assignedDate: TUE }, undefined)).rejects.toMatchObject({
+      status: 422,
+    });
+    await expect(updateTask(owner.id, task.id, { week: { isoYear: 2025, isoWeek: 53 } }, undefined)).rejects.toMatchObject({
+      status: 404,
+    });
+  });
+
+  it("puts a task back where it was in both lists, as undo does", async () => {
+    const owner = await createUser();
+    const a = await createTask(owner.id, week, { title: "A" });
+    const b = await createTask(owner.id, week, { title: "B" });
+    const c = await createTask(owner.id, week, { title: "C", assignedDate: TUE });
+    await updateTask(owner.id, a.id, { assignedDate: TUE, place: { list: "day", before: c.id } }, undefined);
+    const before = await getWeek(owner.id, week);
+
+    await updateTask(owner.id, a.id, { week: next, assignedDate: null }, undefined);
+    await updateTask(
+      owner.id,
+      a.id,
+      {
+        week,
+        assignedDate: TUE,
+        place: [
+          { list: "weekly", before: b.id },
+          { list: "day", before: c.id },
+        ],
+      },
+      undefined,
+    );
+    const after = await getWeek(owner.id, week);
+    expect(ids(weeklyList(after.tasks))).toEqual(ids(weeklyList(before.tasks)));
+    expect(ids(dayList(after.tasks, TUE))).toEqual(ids(dayList(before.tasks, TUE)));
+  });
+
+  it("does not let one user move another user's task", async () => {
+    const owner = await createUser();
+    const intruder = await createUser();
+    const task = await createTask(owner.id, week, { title: "Private" });
+    await expect(updateTask(intruder.id, task.id, { week: next }, undefined)).rejects.toMatchObject({ status: 404 });
+    expect((await getWeek(owner.id, week)).tasks).toHaveLength(1);
+  });
+});
+
 describe("0003_task_day_position migration", () => {
   it("starts each task's day order from its old position", async () => {
     const db = new PGlite();

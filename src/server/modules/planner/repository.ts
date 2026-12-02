@@ -95,7 +95,10 @@ export async function updateTask(
   taskId: string,
   expectedVersion: number,
   patch: Partial<
-    Pick<Task, "title" | "assignedDate" | "status" | "skippedReason" | "position" | "dayPosition" | "completedAt">
+    Pick<
+      Task,
+      "weekId" | "title" | "assignedDate" | "status" | "skippedReason" | "position" | "dayPosition" | "completedAt"
+    >
   >,
 ) {
   const [task] = await ex

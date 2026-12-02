@@ -5,8 +5,8 @@ import { HttpError, notFound, VersionConflict } from "@/server/http";
 import { contentValue } from "@/server/modules/encryption/content";
 import { withContentAccess } from "@/server/modules/encryption/service";
 import type { TaskDto, TaskKind, TaskStatus, WeekDto, WeekNotesDto, WeekSummaryDto } from "@/lib/api-types";
-import { moveTask, PlacementError, type Placement } from "@/lib/task-order";
-import { isValidWeekKey, weekDates, weekStartDate, type WeekKey } from "@/lib/weeks";
+import { moveTask, nextPositions, PlacementError, type Placement, type TaskMove } from "@/lib/task-order";
+import { compareWeeks, isValidWeekKey, weekDates, weekStartDate, type WeekKey } from "@/lib/weeks";
 import * as repo from "./repository";
 
 /*
@@ -130,9 +130,42 @@ export type TaskPatch = {
   assignedDate?: string | null;
   status?: TaskStatus;
   skippedReason?: string | null;
-  /** Drop the task at a spot in one of its lists (after any day change in the same patch). */
-  place?: Placement;
+  /** Move the task to another week: it leaves this week and lands at the bottom of that week's lists. */
+  week?: WeekKey;
+  /**
+   * Drop the task at a spot in its lists (after any day or week change in the same patch).
+   * Two spots, one per list, put a task back exactly where it was in both.
+   */
+  place?: Placement | Placement[];
 };
+
+type TaskChanges = Parameters<typeof repo.updateTask>[3];
+
+/**
+ * Applies `moves` to `task` among `rows` (the tasks of the week it ends up in, itself included)
+ * and records what changed: the task's own day and positions in `changes`, other tasks whose
+ * positions shifted in `renumbered`.
+ */
+function arrangeWeek(rows: Task[], task: Task, moves: TaskMove[], changes: TaskChanges, renumbered: Task[]) {
+  let arranged = rows;
+  try {
+    for (const move of moves) arranged = moveTask(arranged, task.id, move);
+  } catch (error) {
+    if (error instanceof PlacementError) throw new HttpError(422, error.message);
+    throw error;
+  }
+  const before = new Map(rows.map((row) => [row.id, row]));
+  for (const row of arranged) {
+    if (row.id === task.id) {
+      if (row.assignedDate !== task.assignedDate) changes.assignedDate = row.assignedDate;
+      if (row.position !== task.position) changes.position = row.position;
+      if (row.dayPosition !== task.dayPosition) changes.dayPosition = row.dayPosition;
+    } else {
+      const old = before.get(row.id)!;
+      if (row.position !== old.position || row.dayPosition !== old.dayPosition) renumbered.push(row);
+    }
+  }
+}
 
 export async function updateTask(
   userId: string,
@@ -145,35 +178,37 @@ export async function updateTask(
     const found = await repo.findOwnedTask(tx, userId, taskId);
     if (!found) throw notFound("Task");
     const { task, week } = found;
-    assertDateInWeek({ isoYear: week.isoYear, isoWeek: week.isoWeek }, patch.assignedDate);
+    const source = { isoYear: week.isoYear, isoWeek: week.isoWeek };
+    const target = patch.week ?? source;
+    const changingWeek = compareWeeks(target, source) !== 0;
+    if (changingWeek) assertWeekKey(target);
+    assertDateInWeek(target, patch.assignedDate);
 
-    const changes: Parameters<typeof repo.updateTask>[3] = {};
+    const changes: TaskChanges = {};
     if (patch.title !== undefined) changes.title = contentValue(mode, "task.title", patch.title);
 
     // Moving the task: other tasks in its lists may be renumbered too (without new versions).
     const renumbered: Task[] = [];
-    const newDate = patch.assignedDate !== undefined && patch.assignedDate !== task.assignedDate;
-    if (newDate || patch.place) {
+    const places = patch.place === undefined ? [] : Array.isArray(patch.place) ? patch.place : [patch.place];
+    const placeMoves = places.map((place): TaskMove => ({ place }));
+    if (changingWeek) {
+      // It joins the other week at the bottom of its lists, on the chosen day or none.
+      const targetWeek = await repo.ensureWeek(tx, userId, target);
+      await repo.lockWeekOrder(tx, targetWeek.id);
+      const targetTasks = await repo.listTasks(tx, targetWeek.id);
+      const arriving: Task = {
+        ...task,
+        weekId: targetWeek.id,
+        assignedDate: patch.assignedDate ?? null,
+        ...nextPositions(targetTasks),
+      };
+      changes.weekId = targetWeek.id;
+      arrangeWeek([...targetTasks, arriving], task, placeMoves, changes, renumbered);
+    } else if ((patch.assignedDate !== undefined && patch.assignedDate !== task.assignedDate) || places.length > 0) {
       await repo.lockWeekOrder(tx, week.id);
-      const weekTasks = await repo.listTasks(tx, week.id);
-      let arranged: Task[];
-      try {
-        arranged = moveTask(weekTasks, task.id, { assignedDate: patch.assignedDate, place: patch.place });
-      } catch (error) {
-        if (error instanceof PlacementError) throw new HttpError(422, error.message);
-        throw error;
-      }
-      const before = new Map(weekTasks.map((row) => [row.id, row]));
-      for (const row of arranged) {
-        const old = before.get(row.id)!;
-        if (row.id === task.id) {
-          if (row.assignedDate !== old.assignedDate) changes.assignedDate = row.assignedDate;
-          if (row.position !== old.position) changes.position = row.position;
-          if (row.dayPosition !== old.dayPosition) changes.dayPosition = row.dayPosition;
-        } else if (row.position !== old.position || row.dayPosition !== old.dayPosition) {
-          renumbered.push(row);
-        }
-      }
+      const [first, ...rest] = placeMoves;
+      const moves = [{ assignedDate: patch.assignedDate, place: first?.place }, ...rest];
+      arrangeWeek(await repo.listTasks(tx, week.id), task, moves, changes, renumbered);
     }
 
     if (patch.status !== undefined) {
